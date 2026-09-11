@@ -18,6 +18,7 @@ let package = Package(
             resources: [.process("Resources")],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .testTarget(name: "FusionTests", dependencies: ["MacDuo"], swiftSettings: [.swiftLanguageMode(.v5)]),
         .executableTarget(
             name: "lidprobe",
             dependencies: ["LidAngleKit"],

@@ -4,3 +4,7 @@ build/
 *.xcuserstate
 .swiftpm/
 .claude/work/
+
+# Local diagnostics and packaged binaries; installers live in Releases.
+dist/
+verification/

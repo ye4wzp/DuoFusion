@@ -25,7 +25,15 @@ final class LidController: ObservableObject {
     let snapshotter = ScreenSnapshotter()
 
     private let preferences: Preferences
-    private let sensor = LidAngleSensor()
+    private var sensor = LidAngleSensor()
+    private var isRunning = false
+    private var generation = 0
+    private var blockers: Set<String> = []
+    private var enabledSubscription: AnyCancellable?
+    private var lastSensorRead: CFTimeInterval = 0
+    @Published private(set) var isPreviewing = false
+    @Published private(set) var statusMessage = "实时效果未启用"
+    var sensorResolution: String { sensor.resolution?.describedName ?? "不可用" }
     private let overlay = DepthOverlay()
     private let streamer = ScreenStreamer()
 
@@ -78,9 +86,9 @@ final class LidController: ObservableObject {
         let startedAt: CFTimeInterval
         let open: Double
         let shut: Double
-        let closing: CFTimeInterval = 1.4
-        let hold: CFTimeInterval = 0.8
-        let opening: CFTimeInterval = 0.6
+        let closing: CFTimeInterval = 3.0
+        let hold: CFTimeInterval = 1.5
+        let opening: CFTimeInterval = 3.5
 
         /// `nil` once the run is over.
         func angle(at now: CFTimeInterval) -> Double? {
@@ -96,15 +104,61 @@ final class LidController: ObservableObject {
 
     init(preferences: Preferences) {
         self.preferences = preferences
+        enabledSubscription = preferences.$isEnabled.dropFirst().sink { [weak self] enabled in
+            guard !enabled else { return }
+            self?.clearEffect()
+        }
+    }
+
+    func calibrate() {
+        guard preview == nil, let angle = sensor.angle(),
+              let start = FusionPolicy.calibratedStart(angle: angle) else {
+            statusMessage = "请先将屏幕展开到 30°～135°，再校准"
+            return
+        }
+        preferences.thresholdAngle = start
+        preferences.blurSpan = min(60, max(5, start - 20))
+        statusMessage = String(format: "已校准：正常展开 %.1f°，低于 %.1f° 开始效果", angle, start)
+    }
+
+    func emergencyStop() {
+        preferences.isEnabled = false
+        clearEffect()
+        statusMessage = "已立即停止，可在设置中重新启用"
+    }
+
+    private func clearEffect() {
+        generation += 1
+        preview = nil
+        isPreviewing = false
+        isActive = false
+        isCapturePending = false
+        stopDisplayLink()
+        overlay.dismiss(animated: false)
+        snapshotter.endPrewarm()
+        snapshotter.discard()
+        streamer.stop()
+        overlay.discardLive()
+        lastMovedDownTime = -.greatestFiniteMagnitude
+        lastClosingTime = -.greatestFiniteMagnitude
+        lastChangedAngle = nil
+        angularVelocity = 0
+        if let angle = sensor.angle() {
+            rawAngle = angle
+            currentAngle = angle
+            visualAngle.reset(to: angle)
+        }
     }
 
     // MARK: - Lifecycle
 
     func start() {
+        guard !isRunning else { return }
+        isRunning = true
         isSensorAvailable = sensor.isAvailable
-        guard isSensorAvailable else { return }
 
         if let angle = sensor.angle() {
+            lastSensorRead = CACurrentMediaTime()
             rawAngle = angle
             currentAngle = angle
             visualAngle.reset(to: angle)
@@ -113,7 +167,7 @@ final class LidController: ObservableObject {
         builtInLayout = Layout(displayID: NSScreen.builtIn?.displayID, frame: NSScreen.builtIn?.frame)
         observeSystemEvents()
         DistributedNotificationCenter.default().addObserver(
-            forName: Notification.Name("to.maki.MacDuo.preview"),
+            forName: Notification.Name("local.xiafanxing.DuoFusion.preview"),
             object: nil,
             queue: .main
         ) { [weak self] _ in
@@ -130,6 +184,8 @@ final class LidController: ObservableObject {
     }
 
     func stop() {
+        isRunning = false
+        clearEffect()
         pollTimer?.invalidate()
         pollTimer = nil
         pollInterval = 0
@@ -143,7 +199,13 @@ final class LidController: ObservableObject {
 
     /// Plays the effect once on the current screen contents.
     func runPreview() {
-        guard preview == nil, !isActive else { return }
+        guard isRunning, !isSuspended, preview == nil, !isActive else { return }
+        guard snapshotter.hasPermission else {
+            statusMessage = "实时测试需要屏幕录制权限；可以先使用窗口内预览"
+            return
+        }
+        isPreviewing = true
+        statusMessage = "8 秒实时预览中；⌘⇧Esc 可立即停止"
         // Well above the trigger angle, so the sweep runs the pre-warm the way
         // a real close does.
         preview = PreviewRun(
@@ -168,12 +230,13 @@ final class LidController: ObservableObject {
     }
 
     private func poll() {
-        guard !isSuspended else { return }
+        guard isRunning, !isSuspended else { return }
 
         let angle: Double
         if let run = preview {
             guard let scripted = run.angle(at: CACurrentMediaTime()) else {
-                preview = nil
+                clearEffect()
+                statusMessage = "8 秒实时预览结束"
                 return
             }
             angle = scripted
@@ -197,6 +260,8 @@ final class LidController: ObservableObject {
                 )
             }
             consecutiveFailedReads = 0
+            lastSensorRead = CACurrentMediaTime()
+            isSensorAvailable = true
             angle = read
         }
 
@@ -207,14 +272,15 @@ final class LidController: ObservableObject {
         reconcile(angle: angle)
 
         let prewarmZone = preferences.thresholdAngle + preferences.prewarmCeiling
-        let wantsFastPolling = preview != nil || isActive || angle <= prewarmZone + Self.fastPollMargin
+        let wantsFastPolling = preview != nil || isActive ||
+            (preferences.isEnabled && angularVelocity < -Self.triggerClosingSpeed && angle <= prewarmZone + Self.fastPollMargin)
         setPollInterval(wantsFastPolling ? Self.activePollInterval : Self.idlePollInterval)
     }
 
     /// Whether the picture belongs on screen for this angle. It widens the
     /// angle for release and keeps a lid held below the angle showing.
     private func wantsEffect(angle: Double) -> Bool {
-        guard preferences.isEnabled else { return false }
+        guard FusionPolicy.canCapture(running: isRunning, enabled: preferences.isEnabled, preview: preview != nil, suspended: isSuspended, permission: snapshotter.hasPermission) else { return false }
         let threshold = preferences.thresholdAngle
         if isActive {
             guard CACurrentMediaTime() - startedAt > Self.minimumEffectDuration else { return true }
@@ -280,7 +346,8 @@ final class LidController: ObservableObject {
     /// a capture loop running.
     private func updatePrewarm(angle: Double, ceiling: Double) {
         let closingRecently = CACurrentMediaTime() - lastClosingTime < preferences.prewarmLinger
-        guard angle <= ceiling, closingRecently else {
+        guard FusionPolicy.canCapture(running: isRunning, enabled: preferences.isEnabled, preview: preview != nil, suspended: isSuspended, permission: snapshotter.hasPermission),
+              angle <= ceiling, closingRecently else {
             snapshotter.endPrewarm()
             streamer.stop()
             overlay.discardLive()
@@ -303,7 +370,7 @@ final class LidController: ObservableObject {
     private func predictedAngle() -> Double {
         guard angularVelocity < -Self.predictionSpeedFloor else { return rawAngle }
         let staleness = min(CACurrentMediaTime() - lastChangeTime, 0.12)
-        return rawAngle + angularVelocity * (staleness + Self.predictionLatency)
+        return FusionPolicy.predictedAngle(raw: rawAngle, velocity: angularVelocity, latency: staleness + Self.predictionLatency)
     }
 
     private func publish(angle: Double) {
@@ -324,6 +391,8 @@ final class LidController: ObservableObject {
             setPollInterval(Self.activePollInterval)
             presentPicture()
         } else {
+            generation += 1
+            isCapturePending = false
             stopDisplayLink()
             overlay.dismiss(animated: true)
             snapshotter.discard()
@@ -337,6 +406,7 @@ final class LidController: ObservableObject {
     /// Shows the held screenshot, or waits for one. A pre-warm capture that is
     /// already running counts as that wait.
     private func presentPicture() {
+        if preferences.isLivePicture { streamer.start() }
         if preferences.isLivePicture, let screen = NSScreen.builtIn,
            overlay.showLive(
                on: screen,
@@ -367,9 +437,11 @@ final class LidController: ObservableObject {
             return
         }
         isCapturePending = true
+        let token = generation
         Task { [weak self] in
             guard let self else { return }
             await self.snapshotter.captureOnce()
+            guard self.generation == token, self.isRunning, !self.isSuspended else { return }
             self.isCapturePending = false
             Diagnostics.lid.notice(
                 """
@@ -389,9 +461,11 @@ final class LidController: ObservableObject {
     private func requestSeed() {
         isCapturePending = true
         let started = CACurrentMediaTime()
+        let token = generation
         Task { [weak self] in
             guard let self else { return }
             await self.snapshotter.captureOnce()
+            guard self.generation == token, self.isRunning, !self.isSuspended else { return }
             self.isCapturePending = false
             Diagnostics.lid.notice(
                 """
@@ -475,12 +549,28 @@ final class LidController: ObservableObject {
     // MARK: - System events
 
     private func observeSystemEvents() {
+        let distributed = DistributedNotificationCenter.default()
+        for (name, blocked) in [("com.apple.screenIsLocked", true), ("com.apple.screenIsUnlocked", false)] {
+            distributed.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.setBlocked("lock", blocked) }
+            }
+        }
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.suspend() }
+            MainActor.assumeIsolated { self?.setBlocked("sleep", true) }
         }
         workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.resume() }
+            MainActor.assumeIsolated { self?.setBlocked("sleep", false) }
+        }
+        for (name, reason, blocked) in [
+            (NSWorkspace.screensDidSleepNotification, "display", true),
+            (NSWorkspace.screensDidWakeNotification, "display", false),
+            (NSWorkspace.sessionDidResignActiveNotification, "session", true),
+            (NSWorkspace.sessionDidBecomeActiveNotification, "session", false)
+        ] {
+            workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.setBlocked(reason, blocked) }
+            }
         }
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -511,33 +601,28 @@ final class LidController: ObservableObject {
         }
     }
 
-    private func suspend() {
-        Diagnostics.lid.notice("suspend")
-        isSuspended = true
-        stopDisplayLink()
-        overlay.dismiss(animated: false)
-        snapshotter.endPrewarm()
-        snapshotter.discard()
-        streamer.stop()
-        overlay.discardLive()
-        preview = nil
-        isActive = false
-        isCapturePending = false
-    }
-
-    private func resume() {
-        Diagnostics.lid.notice("resume")
-        isSuspended = false
-        // A fresh baseline, so waking with a nearly shut lid does not read as
-        // closing movement.
-        lastChangedAngle = nil
-        angularVelocity = 0
-        lastClosingTime = -.greatestFiniteMagnitude
-        lastMovedDownTime = -.greatestFiniteMagnitude
-        if let angle = sensor.angle() {
-            rawAngle = angle
-            visualAngle.reset(to: angle)
+    private func setBlocked(_ reason: String, _ blocked: Bool) {
+        guard isRunning else { return }
+        if blocked { blockers.insert(reason) } else { blockers.remove(reason) }
+        if !blockers.isEmpty {
+            isSuspended = true
+            clearEffect()
+            statusMessage = "锁屏或休眠中，效果已暂停"
+        } else if isSuspended {
+            isSuspended = false
+            // Rediscover the HID device after wake; never request capture permission here.
+            sensor = LidAngleSensor()
+            isSensorAvailable = sensor.isAvailable
+            lastChangedAngle = nil
+            angularVelocity = 0
+            if let angle = sensor.angle() {
+                lastSensorRead = CACurrentMediaTime()
+                rawAngle = angle
+                currentAngle = angle
+                visualAngle.reset(to: angle)
+            }
+            statusMessage = "已恢复，等待下一次合盖"
+            setPollInterval(Self.idlePollInterval)
         }
-        setPollInterval(Self.idlePollInterval)
     }
 }

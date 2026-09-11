@@ -77,6 +77,7 @@ final class ScreenStreamer {
     private var stream: SCStream?
     private var receiver: Receiver?
     private var startTask: Task<Void, Never>?
+    private var generation = 0
     /// Enumerating every on screen window costs about 70 ms, so the filter is
     /// kept between runs and rebuilt only when the display changes.
     private var filter: SCContentFilter?
@@ -97,18 +98,21 @@ final class ScreenStreamer {
 
     /// Begins capturing, or does nothing if it is already running.
     func start() {
-        guard !isStarted, startTask == nil, device != nil else { return }
+        guard !isStarted, startTask == nil, device != nil, CGPreflightScreenCaptureAccess() else { return }
         guard let target = NSScreen.builtIn, let displayID = target.displayID else { return }
         screen = target
         isStarted = true
+        generation += 1
+        let token = generation
         startTask = Task { [weak self] in
-            await self?.begin(displayID: displayID, on: target)
-            self?.startTask = nil
+            await self?.begin(displayID: displayID, on: target, token: token)
+            if self?.generation == token { self?.startTask = nil }
         }
     }
 
     func stop() {
         guard isStarted || stream != nil else { return }
+        generation += 1
         isStarted = false
         startTask?.cancel()
         startTask = nil
@@ -124,6 +128,7 @@ final class ScreenStreamer {
 
     /// Builds the capture filter without starting anything.
     func warmFilter() async {
+        guard CGPreflightScreenCaptureAccess() else { return }
         guard let displayID = NSScreen.builtIn?.displayID else { return }
         guard filter == nil || filterDisplayID != displayID else { return }
         await rebuildFilter(displayID: displayID)
@@ -146,7 +151,7 @@ final class ScreenStreamer {
         return latest.texture
     }
 
-    private func begin(displayID: CGDirectDisplayID, on target: NSScreen) async {
+    private func begin(displayID: CGDirectDisplayID, on target: NSScreen, token: Int) async {
         guard let device, let receiver = Receiver(device: device) else {
             isStarted = false
             return
@@ -155,7 +160,9 @@ final class ScreenStreamer {
             if filter == nil || filterDisplayID != displayID {
                 await rebuildFilter(displayID: displayID)
             }
-            guard isStarted, let activeFilter = filter else { return }
+            guard generation == token, !Task.isCancelled, isStarted, let activeFilter = filter else {
+                if generation == token { isStarted = false }; return
+            }
 
             let configuration = SCStreamConfiguration()
             configuration.width = Int(activeFilter.contentRect.width * CGFloat(activeFilter.pointPixelScale))
@@ -175,7 +182,7 @@ final class ScreenStreamer {
             )
             let started = CFAbsoluteTimeGetCurrent()
             try await fresh.startCapture()
-            guard isStarted else {
+            guard generation == token, !Task.isCancelled, isStarted else {
                 try? await fresh.stopCapture()
                 return
             }
@@ -189,6 +196,7 @@ final class ScreenStreamer {
                 """
             )
         } catch {
+            guard generation == token else { return }
             Diagnostics.geometry.error("stream failed: \(String(describing: error), privacy: .public)")
             invalidateFilter()
             isStarted = false
@@ -206,10 +214,11 @@ final class ScreenStreamer {
                 return
             }
             // Exclude ourselves, or the overlay feeds back into its own picture.
-            let bundleID = Bundle.main.bundleIdentifier
-            let ownApplications = content.applications.filter { $0.bundleIdentifier == bundleID }
+            let ownApplications = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
             if ownApplications.isEmpty {
                 Diagnostics.geometry.error("stream cannot exclude this app: it owns no window yet")
+                invalidateFilter()
+                return
             }
             filter = SCContentFilter(
                 display: display,

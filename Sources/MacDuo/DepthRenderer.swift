@@ -399,6 +399,7 @@ final class DepthRenderer {
 
     /// - Parameter corners: the picture corners projected onto the screen, in
     ///   points, listed bottom-left, bottom-right, top-right, top-left.
+    @discardableResult
     func render(
         corners: [CGPoint],
         blurStrength: Double,
@@ -407,14 +408,16 @@ final class DepthRenderer {
         dimHingeFloor: Double,
         dimReach: Double,
         maxBlurRadius: Double,
-        maxDim: Double
-    ) {
-        guard let commands = queue.makeCommandBuffer() else { return }
+        maxDim: Double,
+        outputTexture: MTLTexture? = nil
+    ) -> Bool {
+        guard let commands = queue.makeCommandBuffer() else { return false }
         absorbPending(into: commands)
+        let drawable = outputTexture == nil ? layer.nextDrawable() : nil
         guard let texture, screenSize.width > 0, screenSize.height > 0,
-              let drawable = layer.nextDrawable() else {
+              let target = outputTexture ?? drawable?.texture else {
             commands.commit()
-            return
+            return false
         }
 
         let forward = Homography.matrix(
@@ -445,21 +448,26 @@ final class DepthRenderer {
         )
 
         let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = drawable.texture
+        pass.colorAttachments[0].texture = target
         pass.colorAttachments[0].loadAction = .clear
         pass.colorAttachments[0].storeAction = .store
         pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
 
         guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else {
             commands.commit()
-            return
+            return false
         }
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
         encoder.setFragmentTexture(texture, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
-        commands.present(drawable)
+        if let drawable { commands.present(drawable) }
         commands.commit()
+        if outputTexture != nil {
+            commands.waitUntilCompleted()
+            return commands.status == .completed
+        }
+        return true
     }
 }

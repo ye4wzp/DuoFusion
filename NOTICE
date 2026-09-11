@@ -2,3 +2,10 @@ Mac Duo
 Copyright 2026 Makito
 
 Originally developed by Makito.
+
+Duo Fusion local prototype modifications, September 2026:
+- Independent calibration, preview studio and emergency-stop controls.
+- Capture cancellation and session lifecycle changes.
+- Local policy tests and Metal output verification.
+The original project name and author are retained for attribution;
+Duo Fusion is a locally modified prototype, not an official upstream release.

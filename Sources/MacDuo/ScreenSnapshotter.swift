@@ -27,6 +27,7 @@ final class ScreenSnapshotter {
     private(set) var latestImage: CGImage?
     private(set) var latestScreen: NSScreen?
 
+    private var generation = 0
     private var filter: SCContentFilter?
     private var filterDisplayID: CGDirectDisplayID?
     private var timer: Timer?
@@ -35,7 +36,16 @@ final class ScreenSnapshotter {
 
     var isPrewarming: Bool { timer != nil }
 
-    var hasPermission: Bool { CGPreflightScreenCaptureAccess() }
+    private var permissionCheckedAt: TimeInterval = -.infinity
+    private var permissionGranted = false
+    var hasPermission: Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - permissionCheckedAt >= 1 {
+            permissionGranted = CGPreflightScreenCaptureAccess()
+            permissionCheckedAt = now
+        }
+        return permissionGranted
+    }
 
     func beginPrewarm(interval: TimeInterval = 0.2) {
         guard timer == nil else { return }
@@ -54,6 +64,9 @@ final class ScreenSnapshotter {
 
     /// Drops the held screenshot.
     func discard() {
+        generation += 1
+        inFlight?.cancel()
+        inFlight = nil
         latestImage = nil
         latestScreen = nil
     }
@@ -65,6 +78,7 @@ final class ScreenSnapshotter {
 
     /// Builds the capture filter without taking a screenshot.
     func warmFilter() async {
+        guard CGPreflightScreenCaptureAccess() else { return }
         guard let screen = NSScreen.builtIn, let displayID = screen.displayID else { return }
         if filter == nil || filterDisplayID != displayID {
             await rebuildFilter(displayID: displayID)
@@ -78,20 +92,22 @@ final class ScreenSnapshotter {
     @discardableResult
     private func startCapture() -> Task<Void, Never> {
         if let inFlight { return inFlight }
+        let token = generation
         let task = Task { [weak self] in
-            await self?.performCapture()
-            self?.inFlight = nil
+            await self?.performCapture(token: token)
+            if self?.generation == token { self?.inFlight = nil }
         }
         inFlight = task
         return task
     }
 
-    private func performCapture() async {
+    private func performCapture(token: Int) async {
+        guard hasPermission, !Task.isCancelled else { return }
         guard let screen = NSScreen.builtIn, let displayID = screen.displayID else { return }
         if filter == nil || filterDisplayID != displayID {
             await rebuildFilter(displayID: displayID)
         }
-        guard let activeFilter = filter else { return }
+        guard generation == token, !Task.isCancelled, let activeFilter = filter else { return }
 
         let configuration = SCStreamConfiguration()
         configuration.width = Int(activeFilter.contentRect.width * CGFloat(activeFilter.pointPixelScale))
@@ -106,6 +122,7 @@ final class ScreenSnapshotter {
                 contentFilter: activeFilter,
                 configuration: configuration
             )
+            guard generation == token, !Task.isCancelled else { return }
             let elapsed = (CFAbsoluteTimeGetCurrent() - started) * 1000
             latestImage = image
             latestScreen = screen
@@ -145,8 +162,8 @@ final class ScreenSnapshotter {
                 return
             }
             // Exclude ourselves, or a lingering overlay lands in the next snapshot.
-            let bundleID = Bundle.main.bundleIdentifier
-            let ownApplications = content.applications.filter { $0.bundleIdentifier == bundleID }
+            let ownApplications = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
+            guard !ownApplications.isEmpty else { filter = nil; return }
             filter = SCContentFilter(
                 display: display,
                 excludingApplications: ownApplications,

@@ -13,7 +13,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
-APP_NAME="Mac Duo"
+APP_NAME="Duo Fusion"
 BUNDLE="build/${APP_NAME}.app"
 
 BUILD_ARGS=(-c release)
@@ -57,7 +57,7 @@ echo "built ${BUNDLE}"
 codesign -dv "$BUNDLE" 2>&1 | grep -E "Identifier|TeamIdentifier|Signature" || true
 
 if "$RUN_APP"; then
-  pkill -x MacDuo 2>/dev/null || true
+  echo "Open the built app after quitting an earlier Duo Fusion instance."
   sleep 0.5
   open "$BUNDLE"
   echo "launched"

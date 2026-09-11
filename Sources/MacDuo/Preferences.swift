@@ -27,16 +27,16 @@ final class Preferences: ObservableObject {
     }
 
     private static let factory: [String: Any] = [
-        Key.isEnabled: true,
+        Key.isEnabled: false,
         Key.thresholdAngle: 90.0,
         Key.blurSpan: 60.0,
         Key.maxBlurRadius: 135.0,
-        Key.maxDim: 1.0,
-        Key.viewingDistance: 6.0,
+        Key.maxDim: 0.7,
+        Key.viewingDistance: 2.7,
         Key.recession: 1.0,
         Key.blurEvenness: 0.0,
         Key.dimReach: 0.5,
-        Key.showsAngleInMenuBar: false,
+        Key.showsAngleInMenuBar: true,
         Key.isLivePicture: true,
     ]
 
