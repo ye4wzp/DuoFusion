@@ -1,4 +1,11 @@
+<p align="center"><img src="docs/media/hero-cover.png" alt="DuoFusion" width="860"></p>
+
 # Duo Fusion
+
+[![Release](https://img.shields.io/github/v/release/ye4wzp/DuoFusion?style=flat-square)](https://github.com/ye4wzp/DuoFusion/releases/latest)
+![macOS 14+ Apple Silicon](https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-111827?style=flat-square)
+![Swift 6 + Metal](https://img.shields.io/badge/Swift%206-Metal%20%2B%20ScreenCaptureKit-F05138?style=flat-square)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-64748B?style=flat-square)](LICENSE)
 
 基于 [sumimakito/Mac-Duo](https://github.com/sumimakito/Mac-Duo) 的 Apache-2.0 源码，固定上游提交 `aaab77739c62f16cf5be1789b8ba72d37ef43fd4`。
 参考 [jlxc2001/MacBook-Duo](https://github.com/jlxc2001/MacBook-Duo) 的展开点校准、截图调试、紧急停止和锁屏恢复思路，相关新增代码独立实现，未复制第二个项目源码。
